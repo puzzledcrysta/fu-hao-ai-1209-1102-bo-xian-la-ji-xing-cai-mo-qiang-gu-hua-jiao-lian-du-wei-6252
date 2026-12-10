@@ -13,6 +13,7 @@ from pultrusion_cure_grad.cure_step.service import CureStepScheduler
 from pultrusion_cure_grad.die_bench.service import (
     generate_pultrusion_samples,
     run_concurrent_flip_replay,
+    run_continuous_retraction_benchmark,
     run_five_mode_parity_check,
     run_linear_scale_benchmark,
 )
@@ -88,6 +89,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_fault = sub.add_parser("fault-replay", help="Replay concurrent policy flip, lock conflict, and retraction")
     p_fault.add_argument("--seed", type=int, default=1102)
 
+    p_retract_bench = sub.add_parser(
+        "retract-bench",
+        help="Benchmark consecutive early-batch retraction latency, peak memory, and rerun parity",
+    )
+    p_retract_bench.add_argument("--batches", type=int, default=20)
+    p_retract_bench.add_argument("--samples", type=int, default=24)
+    p_retract_bench.add_argument("--retractions", type=int, default=5)
+    p_retract_bench.add_argument("--seed", type=int, default=2611)
+
+    p_retraction_bench = sub.add_parser(
+        "retraction-bench",
+        help="Alias of retract-bench: consecutive retraction latency/memory/parity baseline",
+    )
+    p_retraction_bench.add_argument("--batches", type=int, default=20)
+    p_retraction_bench.add_argument("--samples", type=int, default=24)
+    p_retraction_bench.add_argument("--retractions", type=int, default=5)
+    p_retraction_bench.add_argument("--seed", type=int, default=2611)
+
     p_serve = sub.add_parser("serve", help="Start standard-library HTTP API server")
     p_serve.add_argument("--host", type=str, default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=18481)
@@ -112,6 +131,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "fault-replay":
         report = run_concurrent_flip_replay(seed=args.seed)
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.all_passed else 1
+
+    if args.command in ("retract-bench", "retraction-bench"):
+        report = run_continuous_retraction_benchmark(
+            batch_count=args.batches,
+            samples_per_batch=args.samples,
+            retract_count=args.retractions,
+            seed=args.seed,
+        )
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0 if report.all_passed else 1
 

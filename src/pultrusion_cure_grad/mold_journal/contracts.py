@@ -103,3 +103,82 @@ class RetractionResult:
     restored_snapshot: CureModelSnapshot
     retracted_commit: PullCommitRecord
     already_retracted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LineageHeadState:
+    """Single-row authoritative version watermark for the online lineage.
+
+    ``lineage_version`` is bumped on every effective-lineage mutation; the
+    snapshot head, current alarm set and reconciliation watermark all share it
+    so readers can observe one same-version online state.
+    """
+
+    lineage_version: int
+    effective_head_snapshot_version: int
+    alarm_version: int
+    reconcile_version: int
+    sequence: tuple[tuple[str, int], ...]
+    updated_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class LineageBatchState:
+    """Per-generation state of one logical batch (stable ``run_token``)."""
+
+    run_token: str
+    generation: int
+    seq_position: int
+    status: str
+    payload_digest: str
+    policy_version: int
+    original_pre_version: int
+    original_post_version: int
+    lineage_version: int
+    updated_epoch: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class LineageStepDraft:
+    """One recomputed canonical chain step persisted inside a lineage rebuild."""
+
+    run_token: str
+    generation: int
+    seq_position: int
+    payload_digest: str
+    policy_version: int
+    step_index: int
+    weights: tuple[float, ...]
+    bias: float
+    last_loss: float
+    effective_mass: float
+    active_count: int
+    quarantined_count: int
+    cavity_records: tuple[QuarantinedCavityRecord, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LineageRebuildDraft:
+    """Atomic lineage rebuild plan: new effective sequence plus recomputed steps."""
+
+    reason: str
+    steps: tuple[LineageStepDraft, ...]
+    sequence: tuple[tuple[str, int], ...]
+    expected_lineage_version: int | None = None
+    anchor_snapshot_version: int = 1
+    retired_states: tuple[tuple[str, int], ...] = ()
+    superseded_states: tuple[tuple[str, int], ...] = ()
+    retract_commit_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LineageRebuildOutcome:
+    """Versions produced by one atomic lineage rebuild transaction."""
+
+    lineage_version: int
+    tip_snapshot_version: int
+    step_versions: tuple[tuple[int, int], ...]
+    alarm_count: int

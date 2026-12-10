@@ -11,6 +11,7 @@ from typing import Sequence
 from pultrusion_cure_grad.cavity_feed.contracts import CavitySample, FeedPolicy
 from pultrusion_cure_grad.cure_audit.service import CureAuditService, compare_outcomes
 from pultrusion_cure_grad.cure_step.service import CureStepScheduler
+from pultrusion_cure_grad.lineage_replay.service import LineageReplayCoordinator
 from pultrusion_cure_grad.mold_journal.contracts import (
     OptimisticLockError,
     PolicyVersionMismatchError,
@@ -18,9 +19,21 @@ from pultrusion_cure_grad.mold_journal.contracts import (
 from pultrusion_cure_grad.mold_journal.service import MoldJournalStore
 from pultrusion_cure_grad.resin_norm.service import ResinNormalizer
 
-from .contracts import ConcurrentFlipReport, FiveModeParityReport, LinearScaleBenchReport
+from .contracts import (
+    ConcurrentFlipReport,
+    ContinuousRetractionBenchReport,
+    FiveModeParityReport,
+    LinearScaleBenchReport,
+)
 
 DEFAULT_CAVITIES: tuple[str, ...] = ("CAV-A1", "CAV-A2", "CAV-B1", "CAV-B2")
+
+# Acceptance baselines for consecutive early-batch retractions on the reference
+# scale (20 batches x 24 samples, 5 consecutive retractions). The replay is exact
+# and streaming; these bounds keep recomputation from dragging the production line.
+CONTINUOUS_RETRACT_TOTAL_LATENCY_BASELINE_MS = 10000.0
+CONTINUOUS_RETRACT_MAX_CALL_LATENCY_MS = 3000.0
+CONTINUOUS_RETRACT_MEMORY_BASELINE_KIB = 32768.0
 
 
 def generate_pultrusion_samples(
@@ -224,3 +237,135 @@ def run_linear_scale_benchmark(items: int = 600, batches: int = 30, seed: int = 
         )
     finally:
         journal.close()
+
+
+def _retract_bench_samples(index: int, count: int, seed: int) -> list[CavitySample]:
+    """Deterministic per-batch telemetry for the continuous-retraction benchmark."""
+    return generate_pultrusion_samples(
+        count=count,
+        seed=seed + index * 101,
+        inject_exotherm_every=8,
+        inject_sentinel_every=11,
+    )
+
+
+def run_continuous_retraction_benchmark(
+    batch_count: int = 20,
+    samples_per_batch: int = 24,
+    retract_count: int = 5,
+    seed: int = 2611,
+    latency_baseline_ms: float = CONTINUOUS_RETRACT_TOTAL_LATENCY_BASELINE_MS,
+    max_call_latency_ms: float = CONTINUOUS_RETRACT_MAX_CALL_LATENCY_MS,
+    memory_baseline_kib: float = CONTINUOUS_RETRACT_MEMORY_BASELINE_KIB,
+) -> ContinuousRetractionBenchReport:
+    """Measure consecutive early retractions against latency/memory baselines and parity.
+
+    The scenario commits ``batch_count`` qualified-ish micro-batches, then withdraws the
+    earliest ``retract_count`` batches one by one through the lineage coordinator (each
+    retraction replays the surviving suffix). Final online weights must equal a fresh
+    rerun of the surviving batches; wall time and tracemalloc peak must stay under the
+    published baselines.
+    """
+    if batch_count <= 0 or samples_per_batch <= 0:
+        raise ValueError("batch_count and samples_per_batch must be positive")
+    if retract_count < 0 or retract_count > batch_count:
+        raise ValueError("retract_count must be within [0, batch_count]")
+
+    feed_policy = FeedPolicy(micro_batch_size=6, pad_to_fixed_width=True)
+    journal = MoldJournalStore(":memory:")
+    try:
+        scheduler = CureStepScheduler(journal)
+        coordinator = LineageReplayCoordinator(journal, scheduler=scheduler, audit=None)
+
+        # Commit the original chain. Samples are persisted as replay slices in the
+        # ledger; the benchmark does not retain the full dataset in process memory.
+        for index in range(batch_count):
+            samples = _retract_bench_samples(index, samples_per_batch, seed)
+            scheduler.run_samples(
+                f"LR-{index:02d}", samples, "micro_batch", feed_policy, seed=5000 + index, commit=True
+            )
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+
+        per_retract_ms: list[float] = []
+        started_all = time.perf_counter()
+        for index in range(retract_count):
+            started = time.perf_counter()
+            coordinator.retract(f"LR-{index:02d}", reason="continuous_retraction_benchmark")
+            per_retract_ms.append(max(0.01, (time.perf_counter() - started) * 1000.0))
+        total_elapsed_ms = max(0.01, (time.perf_counter() - started_all) * 1000.0)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+        if not was_tracing:
+            tracemalloc.stop()
+        peak_memory_kib = peak_bytes / 1024.0
+
+        # Independent reference: fresh ledger containing exactly the surviving batches.
+        reference_journal = MoldJournalStore(":memory:")
+        try:
+            reference_scheduler = CureStepScheduler(reference_journal)
+            last_reference = None
+            for index in range(retract_count, batch_count):
+                surviving = _retract_bench_samples(index, samples_per_batch, seed)
+                last_reference = reference_scheduler.run_samples(
+                    f"REF-{index:02d}", surviving, "micro_batch", feed_policy,
+                    seed=5000 + index, commit=True,
+                )
+            online_head = journal.get_latest_snapshot()
+            if last_reference is None:
+                reference_head = reference_journal.get_snapshot(1)
+                parity_diff = max(
+                    max((abs(a - b) for a, b in zip(online_head.weights, reference_head.weights)), default=0.0),
+                    abs(online_head.bias - reference_head.bias),
+                )
+            else:
+                reference_head = reference_journal.get_latest_snapshot()
+                parity_diff = max(
+                    max((abs(a - b) for a, b in zip(online_head.weights, reference_head.weights)), default=0.0),
+                    abs(online_head.bias - reference_head.bias),
+                    abs(online_head.last_loss - last_reference.reduction.loss),
+                )
+        finally:
+            reference_journal.close()
+
+        max_retract_ms = max(per_retract_ms, default=0.0)
+        avg_retract_ms = sum(per_retract_ms) / len(per_retract_ms) if per_retract_ms else 0.0
+        latency_pass = total_elapsed_ms < latency_baseline_ms and max_retract_ms < max_call_latency_ms
+        memory_pass = peak_memory_kib < memory_baseline_kib
+        parity_pass = parity_diff <= 1e-12
+        all_passed = latency_pass and memory_pass and parity_pass
+        return ContinuousRetractionBenchReport(
+            batch_count=batch_count,
+            samples_per_batch=samples_per_batch,
+            retract_count=retract_count,
+            total_elapsed_ms=total_elapsed_ms,
+            max_retract_ms=max_retract_ms,
+            avg_retract_ms=avg_retract_ms,
+            per_retract_ms=tuple(per_retract_ms),
+            peak_memory_kib=peak_memory_kib,
+            latency_baseline_ms=latency_baseline_ms,
+            memory_baseline_kib=memory_baseline_kib,
+            final_max_parity_diff=parity_diff,
+            latency_pass=latency_pass,
+            memory_pass=memory_pass,
+            parity_pass=parity_pass,
+            all_passed=all_passed,
+            details={
+                "max_call_latency_baseline_ms": max_call_latency_ms,
+                "surviving_batches": batch_count - retract_count,
+                "lineage_version": journal.get_lineage_head().lineage_version,
+                "snapshot_count": int(journal._conn.execute(
+                    "SELECT COUNT(*) FROM cure_model_snapshots"
+                ).fetchone()[0]),
+            },
+        )
+    finally:
+        journal.close()
+
+
+# Descriptive aliases for the continuous-retraction baseline entry point.
+run_retraction_replay_benchmark = run_continuous_retraction_benchmark
+run_consecutive_retraction_benchmark = run_continuous_retraction_benchmark

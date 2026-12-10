@@ -116,6 +116,7 @@ class CureStepScheduler:
                 run_token, payload_digest, pre_snap.snapshot_version, policy.policy_version,
                 step_update.updated_weights, step_update.updated_bias, reduction.loss,
                 reduction.effective_mass, reduction.active_count, total_quar, cavity_recs,
+                replay_slices=slices,
             )
         else:
             post_snap = CureModelSnapshot(

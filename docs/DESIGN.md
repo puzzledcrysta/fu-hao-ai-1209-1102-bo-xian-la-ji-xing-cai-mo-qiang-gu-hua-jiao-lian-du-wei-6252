@@ -52,3 +52,14 @@ cavity_feed          mold_journal
 1. **多温区非线性动力学基函数扩展接缝**：当前 `die_fold` 采用 6 维标准化特征的带 L2 岭回归线性动力学模型；后续可在 `resin_norm.contracts.FEATURE_NAMES` 与 `die_fold` 之间插入多项式/Arrhenius 温区交互特征映射器，而无需改动 `mold_journal` 持久化结构或 `cure_step` 调度协议。
 2. **分布式跨机归约序列化接缝**：`FoldAccumulator` 当前以内存精确有理数状态支持同进程多腔道分片合并；其状态可无损序列化为 `(numerator, denominator)` 对，二期可直接接入跨工控机 gRPC/HTTP 分片归约树，继续保持逐位一致。
 3. **外部时序观测与告警回推接缝**：`cure_audit` 的暂挂队列（Hold Queue）与 `exotherm_arbiter` 的隔离裁决已结构化落盘；二期可在 `cure_audit` 服务层挂载只读事件订阅器，向车间 PLC 或看板推送超温锁模信号，不影响核心事务路径。
+
+## 5. 撤回保批次、同号补交与连续撤回性能（Lineage Replay）
+
+初版 `retract_pull_commit` 直接把 `journal_head` 拨回被撤批次的 `pre_snapshot_version`，当被撤的是早期失准批次时，其后已提交的合格批次会一并从在线指针丢失，同号补交又会撞上 `run_token` 主键与摘要冲突，腔道告警也停留在作废代次。二期在不破坏既有 8 包 DAG 的前提下新增 `lineage_replay` 编排层（依赖 `cure_step` 与 `mold_journal`，不被底层包反向依赖）：
+
+1. **载荷即账本**：`commit_cure_update` 在提交事务内把本次规划切片（含空槽与哨兵样本的精确结构）序列化进 `pull_batch_payloads(run_token, generation)`，使任意历史有效批次都可在进程重启后无损重放；`pull_commit_log` 与 `cure_model_snapshots` 作为不可变审计历史保留。
+2. **代次与有效序列**：`lineage_batch_state` 记录每个 `(run_token, generation)` 的原位置与状态（effective/retracted/superseded），`lineage_head.active_sequence_json` 是当前有效逻辑批次的有序序列，`lineage_version` 是唯一版本水位。
+3. **先算后换、单事务同版切换**：协调器在进程级 `RLock` 内按有效序列从基线快照流式重放（每批只载入自身载荷，复用 `CureStepScheduler.execute_slices(commit=False)` 的精确有理数链路，衰减步按有效位置重新编号），得到与"干净重跑有效批次"逐位一致的计划；随后 `persist_lineage_rebuild` 在一个 `BEGIN IMMEDIATE` 事务内落新快照、替换 `lineage_canonical_commits`、把旧告警置 `superseded` 并重写当前告警、切换 `journal_head` 与三个同值水位。读路径（`/healthz`、`/revisions`、`/lineage`）因此永远只看到一个完整版本。
+4. **兼容快路径**：当撤回的是**原始链尾部、且规范链版本与不可变提交链一致**的批次时，仍走 `retract_pull_commit` 的版本稳定回退（返回既有 `pre_snapshot` 版本号），保证既有审计/故障回放语义与断言不变；任何经历过重建或非尾部/换代次撤回都走完整重建。
+5. **并发线性化**：HTTP `ThreadingHTTPServer` 的多线程请求共享同一个 `CureApiApp.lineage` 协调器锁；账本 `lineage_version` CAS 与 SQLite `busy_timeout` 兜底跨入口竞争。撤回与同号补交的任意交错都线性化为某个确定序列，重试按 `(token, generation, digest)` 幂等。
+6. **时延与峰值内存基准**：早期撤回的代价是重放其后缀，复杂度为 O(幸存批次数)；实现上不持有全量样本（载荷在 SQLite，逐批 JSON 载入即释放）、CPU 计划只保留每批 6 维结果与裁决摘要、告警/快照批量写入。`die_bench.run_continuous_retraction_benchmark` 对连续撤回做墙钟与 `tracemalloc` 峰值度量并对照基准（默认 20×24、撤 5 批：总时延 < 10 s、单批 < 3 s、峰值 < 32 MiB、parity = 0），防止连续撤回把产线重算拖出 SLA。

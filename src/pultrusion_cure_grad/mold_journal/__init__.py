@@ -3,6 +3,11 @@
 from .contracts import (
     CureModelSnapshot,
     DiePolicyRevision,
+    LineageBatchState,
+    LineageHeadState,
+    LineageRebuildDraft,
+    LineageRebuildOutcome,
+    LineageStepDraft,
     OptimisticLockError,
     PolicyVersionMismatchError,
     PullCommitRecord,
@@ -14,6 +19,11 @@ from .service import MoldJournalStore, default_policy_revision
 __all__ = [
     "CureModelSnapshot",
     "DiePolicyRevision",
+    "LineageBatchState",
+    "LineageHeadState",
+    "LineageRebuildDraft",
+    "LineageRebuildOutcome",
+    "LineageStepDraft",
     "MoldJournalStore",
     "OptimisticLockError",
     "PolicyVersionMismatchError",

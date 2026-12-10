@@ -24,7 +24,10 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m pultrusion_cure_grad.cli demo
 PYTHONPATH=src python3 -m pultrusion_cure_grad.cli bench --items 600 --batches 30
 PYTHONPATH=src python3 -m pultrusion_cure_grad.cli fault-replay
+PYTHONPATH=src python3 -m pultrusion_cure_grad.cli retract-bench --batches 20 --samples 24 --retractions 5
 ```
+
+`retract-bench` 演练"连续撤回最早批次"场景：校验撤回后线上权重与剩余有效批次全新重跑逐位一致（误差 0.0），并守住总时延、单次撤回时延与 `tracemalloc` 峰值内存基准。
 
 3. 启动本地标准库 HTTP API 服务（默认端口 `18481`）：
 
@@ -42,8 +45,9 @@ PYTHONPATH=src python3 -m pultrusion_cure_grad.cli serve --host 127.0.0.1 --port
 - `exotherm_arbiter`：模腔放热峰异常判定、热失控腔道降权或隔离与安全阈值闸门。
 - `die_fold`：基于精确有理数归约与规范样本序的多腔道确定性梯度归约器，保障五模式严格数值一致。
 - `cure_step`：微批梯度累积调度器、全局梯度范数裁剪、指数学习率衰减更新与版本锚定提交。
-- `cure_audit`：更新前后数值对齐核验报告、多模式偏差指标汇总与漂移批次暂挂队列。
-- `die_bench`：五模式等价性回放校验器、版本并发翻转脏态故障回放与线性时间/有界内存基准测试。
+- `cure_audit`：更新前后数值对齐核验报告、多模式偏差指标汇总与漂移批次暂挂队列；撤回入口经血缘协调器执行保批次重算并同步暂挂状态。
+- `lineage_replay`：血缘版本协调器——早期失准批次撤回后按有效序列流式重放后续合格批次、原批次号复测值的同号代次补交与幂等重试、快照/告警/对账同版原子切换、并发撤回与补交线性化。
+- `die_bench`：五模式等价性回放校验器、版本并发翻转脏态故障回放与线性时间/有界内存基准测试，另含连续撤回时延/峰值内存基准。
 
 详细的数据契约与约束见 [docs/SPEC.md](docs/SPEC.md)，架构演进与状态流转见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -57,8 +61,11 @@ PYTHONPATH=src python3 -m pultrusion_cure_grad.cli serve --host 127.0.0.1 --port
 | `GET /routes` | 列出当前服务注册的全部路由与方法 |
 | `POST /api/cure/runs` | 提交拉挤模腔微批并执行版本锚定梯度累积更新 |
 | `GET /api/cure/revisions` | 查询规则版本列表、当前活跃规则与最新固化模型快照 |
-| `POST /api/cure/retract` | 按 `run_token` 撤回迟到批次或将活跃规则回滚至指定版本 |
+| `POST /api/cure/retract` | 按 `run_token` 撤回迟到批次（保留并重放后续合格批次）或将活跃规则回滚至指定版本 |
 | `GET /api/cure/audit` | 获取近期核验报告、对齐指标与暂挂漂移队列 |
+| `GET /api/cure/lineage` | 获取同版血缘视图：`lineage_version` 水位、在线快照头、当前腔道告警、规范链与对账版本 |
+
+同号补交：撤回后以**相同 `run_token`** 向 `POST /api/cure/runs` 提交复测样本即生成新代次并在原位置重建有效链；相同载荷的重试幂等返回，不重复入账。撤回/补交响应与 `/api/cure/lineage` 中的 `lineage_version`、`alarm_version`、`reconcile_version` 三者同值。
 
 ## 容器化部署（可选）
 

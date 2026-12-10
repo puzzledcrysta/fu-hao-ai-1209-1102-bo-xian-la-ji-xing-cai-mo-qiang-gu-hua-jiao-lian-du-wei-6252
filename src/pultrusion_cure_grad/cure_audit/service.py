@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from typing import Any
 
 from pultrusion_cure_grad.cure_step.contracts import CureRunOutcome
 from pultrusion_cure_grad.die_fold.contracts import FoldReductionResult
@@ -67,11 +68,24 @@ class CureAuditService:
         self.max_quarantine_ratio = max_quarantine_ratio
         self._reports: list[ReconciliationReport] = []
         self._hold_queue: dict[str, HoldQueueItem] = {}
+        self._lineage: Any | None = None
+
+    def attach_lineage(self, coordinator: Any) -> None:
+        """Attach the lineage replay coordinator so retractions preserve qualified batches."""
+        self._lineage = coordinator
+
+    def _get_lineage_coordinator(self) -> Any:
+        if self._lineage is None:
+            from pultrusion_cure_grad.lineage_replay.service import LineageReplayCoordinator
+
+            self._lineage = LineageReplayCoordinator(journal=self.journal, audit=self)
+        return self._lineage
 
     def reconcile_outcome(
         self,
         outcome: CureRunOutcome,
         reference_outcome: CureRunOutcome | None = None,
+        lineage_version: int = 0,
     ) -> ReconciliationReport:
         """Verify committed journal snapshot matches expected gradient step and quarantine limits."""
         now = int(time.time())
@@ -126,14 +140,21 @@ class CureAuditService:
         report = ReconciliationReport(
             outcome.run_token, outcome.policy_version, pre.snapshot_version, post.snapshot_version,
             expected_vs_committed, step.weight_delta_l2, active_n, quar_n, quar_ratio,
-            passed, held, tuple(notes), now,
+            passed, held, tuple(notes), now, lineage_version,
         )
         self._reports.append(report)
         return report
 
-    def retract_and_resolve(self, run_token: str, reason: str = "audit_retraction") -> RetractionResult:
-        """Retract a committed pull-run in mold_journal and mark its hold item resolved."""
-        result = self.journal.retract_pull_commit(run_token=run_token, reason=reason)
+    def retract_and_resolve(self, run_token: str, reason: str = "audit_retraction") -> Any:
+        """Retract a committed pull-run with lineage-preserving replay and resolve its hold.
+
+        The attached :class:`LineageReplayCoordinator` rebuilds the effective chain so
+        later qualified batches survive an early retraction; when no coordinator is
+        attached the legacy journal head-rewind path is used.
+        """
+        coordinator = self._get_lineage_coordinator()
+        result = coordinator.retract(run_token=run_token, reason=reason)
+        retraction = getattr(result, "retraction", result)
         existing = self._hold_queue.get(run_token)
         if existing is not None:
             self._hold_queue[run_token] = HoldQueueItem(
@@ -165,11 +186,19 @@ class CureAuditService:
     def summary(self) -> dict[str, object]:
         unresolved = [i for i in self._hold_queue.values() if not i.resolved]
         passed_count = sum(1 for r in self._reports if r.passed)
+        lineage_head = self.journal.get_lineage_head()
         return {
             "total_reports": len(self._reports),
             "passed_reports": passed_count,
             "held_reports": len(self._reports) - passed_count,
             "unresolved_hold_count": len(unresolved),
+            "lineage_version": lineage_head.lineage_version,
+            "lineage_alarm_version": lineage_head.alarm_version,
+            "lineage_reconcile_version": lineage_head.reconcile_version,
+            "lineage_sequence": [
+                {"run_token": token, "generation": generation}
+                for token, generation in lineage_head.sequence
+            ],
             "reports": [r.to_dict() for r in self.list_reports(limit=25)],
             "hold_queue": [h.to_dict() for h in self.list_hold_queue(unresolved_only=False)],
         }

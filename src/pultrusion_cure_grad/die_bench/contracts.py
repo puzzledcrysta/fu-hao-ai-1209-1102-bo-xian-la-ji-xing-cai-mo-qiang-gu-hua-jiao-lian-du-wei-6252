@@ -73,3 +73,35 @@ class LinearScaleBenchReport:
         data["peak_memory_kib"] = round(self.peak_memory_kib, 2)
         data["final_loss"] = round(self.final_loss, 6)
         return data
+
+
+@dataclass(frozen=True, slots=True)
+class ContinuousRetractionBenchReport:
+    """Latency, peak-memory and parity baseline for consecutive early-batch retractions."""
+
+    batch_count: int
+    samples_per_batch: int
+    retract_count: int
+    total_elapsed_ms: float
+    max_retract_ms: float
+    avg_retract_ms: float
+    per_retract_ms: tuple[float, ...]
+    peak_memory_kib: float
+    latency_baseline_ms: float
+    memory_baseline_kib: float
+    final_max_parity_diff: float
+    latency_pass: bool
+    memory_pass: bool
+    parity_pass: bool
+    all_passed: bool
+    details: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["total_elapsed_ms"] = round(self.total_elapsed_ms, 3)
+        data["max_retract_ms"] = round(self.max_retract_ms, 3)
+        data["avg_retract_ms"] = round(self.avg_retract_ms, 3)
+        data["per_retract_ms"] = [round(v, 3) for v in self.per_retract_ms]
+        data["peak_memory_kib"] = round(self.peak_memory_kib, 2)
+        data["final_max_parity_diff"] = f"{self.final_max_parity_diff:.3e}"
+        return data

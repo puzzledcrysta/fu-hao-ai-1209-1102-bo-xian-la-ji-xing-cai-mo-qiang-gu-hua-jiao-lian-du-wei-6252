@@ -50,3 +50,15 @@
 - **五模式参数误差上限**：单条、微批（含空槽）、整批、乱序、按腔道分片五种模式下，更新后权重、偏置、梯度与损失最大绝对误差 $\le 10^{-12}$。
 - **并发版本翻转保护**：微批执行中途若后台切换活跃规则版本或推进模型快照版本，提交必须抛出并发冲突异常，数据库快照版本与参数保持不变。
 - **撤回与回滚隔离**：执行迟到批次撤回后，当前最新有效模型状态回退到提交前快照，后续新批次从回退后的快照继续累积。
+
+## 6. 血缘版本、保批次撤回与同号补交（Lineage Replay）
+
+单纯把 `journal_head` 拨回被撤批次的 `pre_snapshot_version` 会丢弃其后已合格的批次结果；系统在 `lineage_replay.LineageReplayCoordinator` 与 `mold_journal` 的血缘账本上提供以下强语义：
+
+1. **逻辑批次与代次**：每个产线批次以稳定 `run_token`（原批次号）标识；同号补交复测值时写入新的 `generation`（从 0 递增）并占据原序列位置。有效序列 `active_sequence` 只包含当前生效代次，按首次提交位置排序。
+2. **保批次重算（lineage rebuild）**：撤回某个位置的失准批次后，协调器以基线快照 `snapshot_version=1`（`step_index=0`）为锚点，按新有效序列逐批流式重放（每批只从 `pull_batch_payloads` 载入自身切片），并按有效位置重新编号学习率衰减步 `η_t = η_0·γ^t`。重算结果与"在干净账本上只按序跑当前有效批次"逐位一致（最大绝对误差 `0.0`）。
+3. **同号补交生效、重试不重复入账**：撤回后用原 `run_token` 提交新复测载荷会生成新一代并触发原子重建；同一 `(run_token, generation)` 且 `payload_digest` 相同的重试只做只读重建返回原规范结果，不新增快照、规范链、告警或提交记录；不同摘要才推进到下一代。
+4. **同版原子视图**：一次重建在单个 `BEGIN IMMEDIATE` 事务内写入新 `cure_model_snapshots`、替换 `lineage_canonical_commits`、将旧 `quarantined_cavities` 置 `superseded=1` 并按新链重写当前腔道告警、推进 `journal_head` 与 `lineage_head` 的单一 `lineage_version`（`alarm_version` 与 `reconcile_version` 同值）。`GET /api/cure/lineage` 与 `/api/cure/revisions`、`/healthz` 均读取该同版水位；被作废告警保留为历史行（`superseded=1`）。
+5. **并发线性化**：协调器进程内 `RLock` 串行化所有撤回/补交变更，账本事务以 `lineage_version` CAS 防跨入口竞争；并发撤回与补交的任意交错都收敛到某个确定的有效序列，且快照、告警、对账版本一致。
+6. **连续撤回时延与峰值内存基准**：`die_bench.run_continuous_retraction_benchmark`（CLI `retract-bench`）以 20 批 × 24 样本、连续撤回 5 个最早批次为默认基准，验收线为总时延 `< 10000 ms`、单次撤回 `< 3000 ms`、`tracemalloc` 峰值 `< 32768 KiB`、终态与有效批次重跑最大参数误差 `≤ 1e-12`（实测为 `0.0`，默认规模总时延约 0.6 s、峰值约 0.4 MiB）。重放按批流式载入、CPU 计划先算后原子切换，峰值内存只与单批规模相关而非全量历史。
+

@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 from pultrusion_cure_grad.cavity_feed.contracts import CavitySample, FeedPolicy
 from pultrusion_cure_grad.cure_audit.service import CureAuditService
 from pultrusion_cure_grad.cure_step.service import CureStepScheduler
+from pultrusion_cure_grad.lineage_replay import LineageReplayCoordinator
+from pultrusion_cure_grad.lineage_replay.contracts import LineageReplayError
 from pultrusion_cure_grad.mold_journal.contracts import (
     OptimisticLockError,
     PolicyVersionMismatchError,
@@ -22,10 +24,13 @@ from pultrusion_cure_grad.mold_journal.service import MoldJournalStore
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL status"},
     {"method": "GET", "path": "/routes", "summary": "List registered HTTP API routes"},
-    {"method": "POST", "path": "/api/cure/runs", "summary": "Execute a version-pinned micro-batch cure run"},
-    {"method": "GET", "path": "/api/cure/revisions", "summary": "Inspect policy revisions and latest model snapshot"},
-    {"method": "POST", "path": "/api/cure/retract", "summary": "Retract a late commit or rollback policy revision"},
+    {"method": "POST", "path": "/api/cure/runs", "summary": "Execute a version-pinned micro-batch cure run; same-token retest replaces a retracted generation"},
+    {"method": "POST", "path": "/api/cure/resubmit", "summary": "Alias of /api/cure/runs for same-number retest submission after retraction"},
+    {"method": "GET", "path": "/api/cure/revisions", "summary": "Inspect policy revisions, latest model snapshot, current alarms and lineage watermark"},
+    {"method": "GET", "path": "/api/cure/alarms", "summary": "Current version-aligned cavity quarantine alarms with lineage watermark"},
+    {"method": "POST", "path": "/api/cure/retract", "summary": "Retract a batch with lineage-preserving replay or roll back policy revision"},
     {"method": "GET", "path": "/api/cure/audit", "summary": "Retrieve reconciliation reports and drift hold queue"},
+    {"method": "GET", "path": "/api/cure/lineage", "summary": "Same-version lineage view: snapshot head, alarms, canonical chain and reconciliation watermark"},
 )
 
 
@@ -36,6 +41,10 @@ class CureApiApp:
         self.journal = journal
         self.scheduler = CureStepScheduler(journal=journal)
         self.audit = CureAuditService(journal=journal)
+        self.lineage = LineageReplayCoordinator(
+            journal=journal, scheduler=self.scheduler, audit=self.audit
+        )
+        self.audit.attach_lineage(self.lineage)
 
     def dispatch(
         self,
@@ -48,12 +57,17 @@ class CureApiApp:
         verb = method.upper()
 
         if verb == "GET" and clean_path == "/healthz":
+            lineage_head = self.journal.get_lineage_head()
             return HTTPStatus.OK, {
                 "status": "ok",
                 "service": "pultrusion_cure_grad",
                 "journal_mode": self.journal.journal_mode(),
                 "active_policy_version": self.journal.get_active_policy().policy_version,
                 "latest_snapshot_version": self.journal.get_latest_snapshot().snapshot_version,
+                "lineage_version": lineage_head.lineage_version,
+                "lineage_snapshot_version": lineage_head.effective_head_snapshot_version,
+                "lineage_alarm_version": lineage_head.alarm_version,
+                "lineage_reconcile_version": lineage_head.reconcile_version,
             }
 
         if verb == "GET" and clean_path == "/routes":
@@ -65,7 +79,16 @@ class CureApiApp:
         if verb == "GET" and clean_path == "/api/cure/audit":
             return HTTPStatus.OK, self.audit.summary()
 
-        if verb == "POST" and clean_path == "/api/cure/runs":
+        if verb == "GET" and clean_path == "/api/cure/lineage":
+            return HTTPStatus.OK, {"lineage": self.lineage.view_dict()}
+
+        if verb == "GET" and clean_path == "/api/cure/alarms":
+            return HTTPStatus.OK, {
+                "alarms": [q.to_dict() for q in self.journal.list_quarantined_cavities()],
+                "lineage": self.lineage.status_dict(),
+            }
+
+        if verb == "POST" and clean_path in ("/api/cure/runs", "/api/cure/resubmit"):
             return self._handle_post_runs(body or {})
 
         if verb == "POST" and clean_path == "/api/cure/retract":
@@ -88,6 +111,7 @@ class CureApiApp:
             "revisions": policies,
             "recent_commits": commits,
             "quarantined_cavities": quarantined,
+            "lineage": self.lineage.status_dict(),
         }
 
     def _handle_post_runs(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -119,23 +143,30 @@ class CureApiApp:
         )
 
         try:
-            outcome = self.scheduler.run_samples(
+            submitted = self.lineage.submit(
                 run_token=run_token,
                 samples=samples,
                 mode=mode,
                 feed_policy=feed_policy,
                 seed=seed,
-                commit=True,
             )
-            report = self.audit.reconcile_outcome(outcome)
         except (OptimisticLockError, PolicyVersionMismatchError) as exc:
             return HTTPStatus.CONFLICT, {"error": "version_conflict", "message": str(exc)}
+        except LineageReplayError as exc:
+            return HTTPStatus.CONFLICT, {"error": "lineage_replay_unavailable", "message": str(exc)}
+        except KeyError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": "not_found", "message": str(exc)}
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid_parameters", "message": str(exc)}
 
         return HTTPStatus.OK, {
-            "outcome": outcome.to_dict(),
-            "reconciliation": report.to_dict(),
+            "outcome": submitted.outcome.to_dict(),
+            "reconciliation": submitted.reconciliation.to_dict() if submitted.reconciliation else None,
+            "lineage": self.lineage.status_dict(),
+            "lineage_version": submitted.lineage_version,
+            "idempotent_replay": submitted.idempotent_replay,
+            "rebuilt": submitted.rebuilt,
+            "rebuild": submitted.report.to_dict() if submitted.report is not None else None,
         }
 
     def _handle_post_retract(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -153,17 +184,36 @@ class CureApiApp:
             if run_token is not None:
                 reason = str(payload.get("reason", "api_late_batch_retraction"))
                 retraction = self.audit.retract_and_resolve(run_token=str(run_token), reason=reason)
-                response["retraction"] = {
-                    "run_token": retraction.run_token,
-                    "already_retracted": retraction.already_retracted,
-                    "restored_snapshot": retraction.restored_snapshot.to_dict(),
-                    "retracted_commit": retraction.retracted_commit.to_dict(),
-                }
+                rich_report = getattr(retraction, "report", None)
+                if hasattr(retraction, "to_dict") and rich_report is not None:
+                    rich = retraction.to_dict()
+                    response["retraction"] = {
+                        "run_token": rich["run_token"],
+                        "already_retracted": rich["already_retracted"],
+                        "restored_snapshot": rich["restored_snapshot"],
+                        "retracted_commit": rich["retracted_commit"],
+                    }
+                    response["lineage_version"] = rich["lineage_version"]
+                    response["rebuilt"] = rich["rebuilt"]
+                    response["rebuild"] = rich["rebuild"]
+                    response["lineage"] = rich["lineage"]
+                else:
+                    response["retraction"] = {
+                        "run_token": retraction.run_token,
+                        "already_retracted": retraction.already_retracted,
+                        "restored_snapshot": retraction.restored_snapshot.to_dict(),
+                        "retracted_commit": retraction.retracted_commit.to_dict(),
+                    }
+                    response["lineage"] = self.lineage.status_dict()
             if rollback_ver is not None:
                 rolled = self.journal.rollback_policy_version(int(rollback_ver))
                 response["rolled_back_policy"] = rolled.to_dict()
         except KeyError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "not_found", "message": str(exc)}
+        except (OptimisticLockError, PolicyVersionMismatchError) as exc:
+            return HTTPStatus.CONFLICT, {"error": "version_conflict", "message": str(exc)}
+        except LineageReplayError as exc:
+            return HTTPStatus.CONFLICT, {"error": "lineage_replay_unavailable", "message": str(exc)}
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid_parameters", "message": str(exc)}
 

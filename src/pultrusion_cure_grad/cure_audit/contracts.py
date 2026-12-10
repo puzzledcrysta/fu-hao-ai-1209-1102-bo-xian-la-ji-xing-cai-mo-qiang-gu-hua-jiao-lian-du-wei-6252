@@ -61,6 +61,7 @@ class ReconciliationReport:
     held: bool
     notes: tuple[str, ...]
     created_epoch: int
+    lineage_version: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
