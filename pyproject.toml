@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pultrusion-cure-grad"
+version = "0.1.0"
+description = "Batch-invariant micro-batch gradient accumulation for fiberglass pultrusion die-cavity resin cure crosslinking"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

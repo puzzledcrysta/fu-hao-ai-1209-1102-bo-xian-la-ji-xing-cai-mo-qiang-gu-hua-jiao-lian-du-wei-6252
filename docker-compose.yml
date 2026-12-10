@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18481:18481"
+    environment:
+      PYTHONPATH: /app/src
+      PULTRUSION_DB_PATH: /app/data/mold_journal.sqlite3
+      PULTRUSION_HOST: 0.0.0.0
+      PULTRUSION_PORT: "18481"
+    restart: unless-stopped
